@@ -1,0 +1,12 @@
+/build/
+/dist/
+__pycache__/
+.ruff_cache/
+*.pyc
+*.log
+*.tar.gz
+.env*
+*.pem
+*.key
+client*.json
+*.conf

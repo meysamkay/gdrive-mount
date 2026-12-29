@@ -1,0 +1,22 @@
+[Unit]
+Description=Google Drive (%i)
+After=graphical-session-pre.target
+Requires=gdrive-vault@%i.service
+Wants=gdrive-watch@%i.service
+After=gdrive-vault@%i.service
+
+[Service]
+Type=notify
+ExecStart=%h/.local/bin/gdrive mount %i
+RuntimeDirectory=gdrive-mount-%i
+RuntimeDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+TimeoutStartSec=90
+TimeoutStopSec=120
+SuccessExitStatus=143
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

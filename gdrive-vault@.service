@@ -1,0 +1,13 @@
+[Unit]
+Description=Private cache for Google Drive (%i)
+PartOf=gdrive-mount@%i.service
+StopWhenUnneeded=yes
+ConditionPathExists=%h/.local/share/gdrive-mount/%i/vault
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+UMask=0077
+LimitCORE=0
+ExecStart=%h/.local/bin/gdrive unlock %i
+ExecStop=/usr/bin/fusermount3 -u %h/.local/share/gdrive-mount/%i/cache

@@ -1,0 +1,47 @@
+--- a/vfs/vfscache/item.go
++++ b/vfs/vfscache/item.go
+@@ -12,7 +12,6 @@
+ 
+ 	"github.com/rclone/rclone/fs"
+ 	"github.com/rclone/rclone/fs/fserrors"
+-	"github.com/rclone/rclone/fs/operations"
+ 	"github.com/rclone/rclone/lib/file"
+ 	"github.com/rclone/rclone/lib/ranges"
+ 	"github.com/rclone/rclone/vfs/vfscache/downloaders"
+@@ -651,8 +650,10 @@
+ 	// Object has disappeared if cacheObj == nil
+ 	if cacheObj != nil {
+ 		o, name := item.o, item.name
++		baseline := item.info.Fingerprint
++		var conflict bool
+ 		unlockMutexForCall(&item.mu, func() {
+-			o, err = operations.Copy(ctx, item.c.fremote, o, name, cacheObj)
++			o, conflict, err = protectedCopy(ctx, item.c.fremote, name, baseline, cacheObj)
+ 		})
+ 		if err != nil {
+ 			if errors.Is(err, fs.ErrorCantUploadEmptyFiles) {
+@@ -662,7 +663,12 @@
+ 			return fmt.Errorf("vfs cache: failed to transfer file from cache to remote: %w", err)
+ 		}
+ 		item.o = o
+-		item._updateFingerprint()
++		if conflict {
++			// Force cache revalidation on next open after saving a sibling.
++			item.info.Fingerprint = "conflict"
++		} else {
++			item._updateFingerprint()
++		}
+ 	}
+ 
+ 	// Write the object back to the VFS layer before we mark it as
+@@ -925,8 +931,8 @@
+ 					fs.Debugf(item.name, "vfs cache: remote object has changed but local object modified - keeping it (remote fingerprint %q != cached fingerprint %q)", remoteFingerprint, item.info.Fingerprint)
+ 				}
+ 			}
+-		} else {
+-			// remote object && no local object
++		} else if !item.info.Dirty {
++			// Never adopt a competing creation as a dirty file’s baseline.
+ 			// Set fingerprint
+ 			item.info.Fingerprint = remoteFingerprint
+ 		}

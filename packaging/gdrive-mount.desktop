@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Google Drive Mount
+Comment=Manage encrypted caches and Google Drive mounts
+Exec=/usr/bin/gdrive
+Icon=drive-harddisk
+Categories=Network;
+Terminal=false

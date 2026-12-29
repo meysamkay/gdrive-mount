@@ -1,0 +1,44 @@
+name: gdrive-mount
+arch: amd64
+platform: linux
+version: "{{ VERSION }}"
+description: Independent Google Drive mount and encrypted local cache for Linux desktops
+section: utils
+priority: optional
+maintainer: meysamkay
+license: MIT
+homepage: https://github.com/meysamkay/gdrive-mount
+overrides:
+  archlinux:
+    depends: [python, python-cryptography, python-gobject, libadwaita, libsecret, gocryptfs, fuse3, zenity, xdg-utils, libnotify, systemd]
+  deb:
+    depends: [python3, python3-cryptography, python3-gi, gir1.2-adw-1 (>= 1.5), gir1.2-secret-1, libsecret-tools, gocryptfs, fuse3, zenity, xdg-utils, libnotify-bin, systemd]
+  rpm:
+    depends: [python3, python3-cryptography, python3-gobject, libadwaita >= 1.5, libsecret, gocryptfs, fuse3, zenity, xdg-utils, libnotify, systemd]
+contents:
+  - src: LICENSE
+    dst: /usr/share/licenses/gdrive-mount/LICENSE
+  - src: release.pub
+    dst: /usr/lib/gdrive-mount/release.pub
+  - src: gdrive
+    dst: /usr/bin/gdrive
+    file_info:
+      mode: 0755
+  - src: build/gdrive-engine
+    dst: /usr/lib/gdrive-mount/engine
+    file_info:
+      mode: 0755
+  - src: dashboard.py
+    dst: /usr/lib/gdrive-mount/dashboard.py
+  - src: offline.py
+    dst: /usr/lib/gdrive-mount/offline.py
+  - src: VERSION
+    dst: /usr/lib/gdrive-mount/VERSION
+  - src: packaging/gdrive-mount.desktop
+    dst: /usr/share/applications/gdrive-mount.desktop
+  - src: build/units/*.service
+    dst: /usr/lib/systemd/user/
+  - src: build/NOTICES
+    dst: /usr/share/doc/gdrive-mount/NOTICES
+  - src: README.md
+    dst: /usr/share/doc/gdrive-mount/README.md

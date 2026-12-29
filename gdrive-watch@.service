@@ -1,0 +1,10 @@
+[Unit]
+Description=Check pending Drive writes at shutdown (%i)
+BindsTo=gdrive-mount@%i.service
+After=gdrive-mount@%i.service
+PartOf=gdrive-mount@%i.service
+
+[Service]
+ExecStart=%h/.local/bin/gdrive watch %i
+Restart=on-failure
+RestartSec=30

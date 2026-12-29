@@ -1,0 +1,932 @@
+#!/usr/bin/python3
+import base64
+import json
+import os
+import re
+import subprocess as sp
+import sys
+import tempfile
+from pathlib import Path
+
+os.umask(0o077)
+home = Path.home()
+base = home / ".local/share/gdrive-mount"
+drives = home / "Google Drive"
+env = {k: v for k, v in os.environ.items() if not k.startswith("RCLONE_")}
+
+
+def run(*args, **opts):
+    return sp.run(args, check=True, env=env, **opts)
+
+
+def profile(name):
+    if not re.fullmatch("[a-z][a-z0-9_]{0,31}", name):
+        raise ValueError(
+            "Use a lowercase letter followed by lowercase letters, digits or underscores (32 characters maximum)."
+        )
+    return base / name
+
+
+import datetime
+import hashlib
+import resource
+import secrets
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.request import urlopen
+
+resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+
+
+def authorize(cid, secret):
+    if not re.fullmatch(
+        r"[A-Za-z0-9_-]+\.apps\.googleusercontent\.com", cid
+    ) or not re.fullmatch(r"[A-Za-z0-9_-]+", secret):
+        raise ValueError("Check your Desktop app client ID and client secret.")
+    state = secrets.token_urlsafe(32)
+    verifier = secrets.token_urlsafe(64)
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+        .decode()
+        .rstrip("=")
+    )
+    result = {}
+
+    class Callback(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(3)
+
+        def do_GET(self):
+            url = urlsplit(self.path)
+            q = parse_qs(url.query)
+            if (
+                url.path != "/"
+                or q.get("state") != [state]
+                or self.headers.get("Host") != address
+            ):
+                self.send_error(400)
+                return
+            result.update(q)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(b"Return to Google Drive Mount to check sign-in.")
+
+    with HTTPServer(("127.0.0.1", 0), Callback) as server:
+        address = "127.0.0.1:" + str(server.server_port)
+        redirect = "http://" + address + "/"
+        params = dict(
+            client_id=cid,
+            redirect_uri=redirect,
+            response_type="code",
+            state=state,
+            scope="https://www.googleapis.com/auth/drive",
+            access_type="offline",
+            prompt="select_account consent",
+            code_challenge=challenge,
+            code_challenge_method="S256",
+        )
+        run(
+            "xdg-open",
+            "https://accounts.google.com/o/oauth2/v2/auth?" + urlencode(params),
+            timeout=30,
+        )
+        server.timeout = 1
+        deadline = time.monotonic() + 300
+        while not result and time.monotonic() < deadline:
+            server.handle_request()
+    if "code" not in result:
+        raise ValueError("Sign-in declined or timed out.")
+    data = urlencode(
+        dict(
+            client_id=cid,
+            client_secret=secret,
+            redirect_uri=redirect,
+            grant_type="authorization_code",
+            code=result["code"][0],
+            code_verifier=verifier,
+        )
+    )
+    with urlopen(
+        "https://oauth2.googleapis.com/token", data.encode(), timeout=30
+    ) as response:
+        token = json.load(response)
+    if not token.get("refresh_token") or not token.get("access_token"):
+        raise ValueError("Google did not grant offline access.")
+    expiry = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+        seconds=int(token["expires_in"])
+    )
+    token["expiry"] = expiry.isoformat()
+    return dict(
+        type="drive",
+        client_id=cid,
+        client_secret=secret,
+        scope="drive",
+        token=json.dumps(token),
+    )
+
+
+prefix = (
+    Path("/usr")
+    if Path(__file__).resolve().parent == Path("/usr/bin")
+    else home / ".local"
+)
+libdir = prefix / "lib/gdrive-mount"
+engine = str(libdir / "engine")
+
+
+def backend(config, args, **kwargs):
+    return sp.run(
+        [engine, "--stdin-config", *args],
+        input=json.dumps(config).encode(),
+        env=env,
+        **kwargs,
+    )
+
+
+def engine_stdin(config):
+    import fcntl
+
+    data = json.dumps(config).encode()
+    reader, writer = os.pipe()
+    try:
+        if len(data) > fcntl.fcntl(writer, fcntl.F_GETPIPE_SZ):
+            fcntl.fcntl(writer, fcntl.F_SETPIPE_SZ, len(data))
+        if os.write(writer, data) != len(data):
+            raise ValueError("Incomplete credential transfer")
+        os.dup2(reader, 0, inheritable=True)
+    finally:
+        os.close(writer)
+        if reader != 0:
+            os.close(reader)
+
+
+def credentials(name, config=None):
+    import gi
+
+    gi.require_version("Secret", "1")
+    from gi.repository import GLib, Secret
+
+    attrs = {"application": "gdrive-mount", "profile": name}
+    try:
+        if config is not None:
+            payload = base64.b64encode(json.dumps(config).encode()).decode()
+            if not Secret.password_store_sync(
+                None,
+                attrs,
+                Secret.COLLECTION_DEFAULT,
+                "Google Drive " + name,
+                payload,
+                None,
+            ):
+                raise ValueError("Could not save Drive credentials")
+        raw = Secret.password_lookup_sync(None, attrs, None)
+    except GLib.Error:
+        raise ValueError("Check that the desktop keyring is unlocked") from None
+    if not raw or (config is not None and not secrets.compare_digest(raw, payload)):
+        raise ValueError("Could not verify the saved Drive credentials")
+    return json.loads(
+        raw if raw.startswith("{") else base64.b64decode(raw, validate=True)
+    )
+
+
+def drive_identity(config):
+    from urllib.request import Request
+
+    token = json.loads(config["token"])["access_token"]
+    request = Request(
+        "https://www.googleapis.com/drive/v3/about?fields=user(permissionId)",
+        headers={"Authorization": "Bearer " + token},
+    )
+    with urlopen(request, timeout=30) as response:
+        identity = json.load(response).get("user", {}).get("permissionId")
+    if not identity:
+        raise ValueError("Unable to verify the Google account.")
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def check_identity(name, config):
+    identity = drive_identity(config)
+    protected = base / "protected-id"
+    if protected.exists():
+        main = protected.read_text().strip()
+        if not re.fullmatch("[0-9a-f]{64}", main) or identity == main:
+            raise ValueError("Protected account. Choose a different Google account.")
+    pin = profile(name) / "identity"
+    if pin.exists() and pin.read_text().strip() != identity:
+        raise ValueError("Wrong account. Existing credentials were left unchanged.")
+    return identity
+
+
+def reconnect(name):
+    if (
+        protected_profile(name)
+        or view_spec(name)
+        or not (profile(name) / "identity").is_file()
+    ):
+        raise ValueError("Cannot safely match this account.")
+    old = credentials(name)
+    new = authorize(old["client_id"], old["client_secret"])
+    check_identity(name, new)
+    credentials(name, new)
+    dialog(
+        "--info",
+        "--title=Sign-in renewed",
+        "--text=The new authorization is saved. Close open files and reconnect the drive to use it.",
+    )
+
+
+def connect(name):
+    folder = profile(name)
+    folder.mkdir(parents=True, exist_ok=False)
+    try:
+        existing = [
+            p.name
+            for p in sorted(base.iterdir())
+            if p != folder
+            and p.is_dir()
+            and not p.is_symlink()
+            and (p / "identity").is_file()
+            and not protected_profile(p.name)
+        ]
+        if (
+            existing
+            and dialog(
+                "--list",
+                "--title=Google sign-in",
+                "--column=OAuth app",
+                "Use the existing desktop app",
+                "Use a different desktop client",
+            )
+            == "Use the existing desktop app"
+        ):
+            previous = credentials(existing[0])
+            cid, secret = previous["client_id"], previous["client_secret"]
+        else:
+            cid = dialog(
+                "--entry",
+                "--title=Desktop OAuth client",
+                "--text=Paste the client ID from Google Auth Platform.",
+            )
+            secret = dialog("--password", "--title=Enter the Desktop app client secret")
+        config = authorize(cid, secret)
+        identity = check_identity(name, config)
+        if any(
+            (profile(other) / "identity").read_text().strip() == identity
+            for other in existing
+        ):
+            raise ValueError(
+                "Account already connected. Open the existing drive or renew its sign-in."
+            )
+        backend(
+            config,
+            ["about", "cloud:"],
+            check=True,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+            timeout=60,
+        )
+        while True:
+            try:
+                credentials(name, config)
+                break
+            except ValueError:
+                dialog(
+                    "--question",
+                    "--title=Keyring error",
+                    "--ok-label=Retry",
+                    "--text=Credentials were not saved. Keep this window open while troubleshooting to preserve your sign-in in memory.",
+                )
+    except BaseException:
+        folder.rmdir()
+        raise
+    vault(name, initialize=True)
+    (folder / "identity").write_text(identity)
+    control("enable", name)
+
+
+def cache_path(name):
+    folder = profile(name)
+    if not (folder / "vault").exists():
+        if (
+            (folder / "cache").exists()
+            or (folder / "identity").exists()
+            or (folder / "view.json").exists()
+        ):
+            raise ValueError("Missing encrypted cache backing directory")
+        return folder
+    cache = folder / "cache"
+    if cache.is_symlink() or not cache.is_mount():
+        raise ValueError("Encrypted cache is locked")
+    return cache
+
+
+def vault(name, initialize=False):
+    folder = profile(name)
+    cipher, cache = folder / "vault", folder / "cache"
+    if not folder.is_dir() or any(p.is_symlink() for p in (folder, cipher, cache)):
+        raise ValueError("Invalid cache location")
+    attrs = ["application", "gdrive-vault", "profile", name]
+    if initialize:
+        if (drives / name).is_mount() or any(folder.iterdir()):
+            raise ValueError("Encryption needs an empty, disconnected profile.")
+        key = secrets.token_urlsafe(48).encode()
+        run("secret-tool", "store", "--label=Drive cache " + name, *attrs, input=key)
+        if run("secret-tool", "lookup", *attrs, stdout=sp.PIPE).stdout.strip() != key:
+            raise ValueError("Cache key verification failed")
+        cipher.mkdir()
+        args = ["-init", str(cipher)]
+    else:
+        key = run("secret-tool", "lookup", *attrs, stdout=sp.PIPE).stdout.strip()
+        if not key:
+            raise ValueError("Cache key unavailable")
+        cache.mkdir(exist_ok=True)
+        if cache.is_mount() or any(cache.iterdir()):
+            raise ValueError("Cache path in use")
+        args = [str(cipher), str(cache)]
+    run(
+        "gocryptfs",
+        "-quiet",
+        "-nosyslog",
+        "-passfile",
+        "/dev/stdin",
+        *args,
+        input=key + b"\n",
+        stdout=sp.DEVNULL,
+        stderr=sp.DEVNULL,
+        timeout=45,
+    )
+    if not initialize:
+        cache_path(name)
+
+
+def pending_uploads(name):
+    """Read rclone VFS metadata locally without accessing file content."""
+    meta = cache_path(name) / "vfsMeta"
+    if not meta.exists():
+        return 0
+    count = 0
+
+    def fail(error):
+        raise error
+
+    for directory, _, files in os.walk(meta, onerror=fail):
+        for filename in files:
+            try:
+                data = json.loads((Path(directory) / filename).read_bytes())
+            except (OSError, ValueError):
+                raise ValueError(
+                    "Cannot verify upload state. Wait and retry."
+                ) from None
+            if not isinstance(data, dict) or type(data.get("Dirty")) is not bool:
+                raise ValueError("Unknown cache format. Cannot verify uploads.")
+            count += data["Dirty"]
+    return count
+
+
+def profile_state(name):
+    """Snapshot one profile for the bar indicator. Never raises."""
+    state = {"mounted": (drives / name).is_mount()}
+    try:
+        state["pending"] = pending_uploads(name)
+    except (OSError, ValueError):
+        state["pending"] = None
+    try:
+        runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / ("gdrive-mount-" + name)
+        state["conflict"] = (runtime / "conflict").exists()
+    except KeyError:
+        state["conflict"] = False
+    return state
+
+
+def write_state():
+    """Aggregate every profile into one file the bar widget watches."""
+    import fcntl
+
+    profiles = {}
+    for folder in sorted(base.glob("*")):
+        if (
+            folder.is_dir()
+            and not folder.is_symlink()
+            and (
+                (folder / "identity").is_file()
+                or (folder / "view.json").exists()
+                or protected_profile(folder.name)
+            )
+        ):
+            try:
+                profiles[folder.name] = profile_state(folder.name)
+            except OSError:
+                continue
+    base.mkdir(parents=True, exist_ok=True)
+    lock = (base / "state.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = json.dumps({"updated": time.time(), "profiles": profiles})
+        tmp = base / "state.json.tmp"
+        tmp.write_text(data)
+        os.replace(tmp, base / "state.json")
+    finally:
+        lock.close()
+
+
+def version():
+    try:
+        text = (libdir / "VERSION").read_text().strip()
+    except OSError:
+        return "dev"
+    return text if re.fullmatch(r"\d+(\.\d+)*", text) else "dev"
+
+
+def verified_manifest(data, signature):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.exceptions import InvalidSignature
+
+    key = Ed25519PublicKey.from_public_bytes(
+        bytes.fromhex((libdir / "release.pub").read_text().strip())
+    )
+    try:
+        key.verify(signature, data)
+    except InvalidSignature:
+        raise ValueError("Release signature rejected.") from None
+    lines = data.decode("ascii").splitlines()
+    if not lines or not re.fullmatch(r"# version [0-9]+\.[0-9]+\.[0-9]+", lines[0]):
+        raise ValueError("Invalid release header.")
+    entries = {}
+    for line in lines[1:]:
+        digest, sep, path = line.partition("  ")
+        file = Path(path).name
+        if (
+            not sep
+            or not re.fullmatch("[a-f0-9]{64}", digest)
+            or not file
+            or file in entries
+        ):
+            raise ValueError("Invalid signed file list.")
+        entries[file] = digest
+    return lines[0].split()[-1], entries
+
+
+def version_key(v):
+    return tuple(int(part) for part in v.split("."))
+
+
+def verify_package(path, manifest):
+    manifest = Path(manifest)
+    release, entries = verified_manifest(
+        manifest.read_bytes(), Path(str(manifest) + ".sig").read_bytes()
+    )
+    if version_key(release) < version_key(version()):
+        raise ValueError("Older release rejected.")
+    with Path(path).open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if entries.get(Path(path).name) != digest:
+        raise ValueError("Package does not match the signed release.")
+    print("Verified signed release " + release)
+
+
+def check_updates():
+    feed = os.environ.get("GDRIVE_UPDATE_FEED", "").rstrip("/")
+    if not feed:
+        print("No signed release source configured. Installed " + version())
+        return
+    if urlsplit(feed).scheme != "https" or not urlsplit(feed).hostname:
+        raise ValueError("Use an HTTPS release directory.")
+
+    def fetch(filename):
+        with urlopen(feed + "/" + filename, timeout=15) as res:
+            if urlsplit(res.url).scheme != "https":
+                raise ValueError("Insecure release redirect.")
+            return res.read(65537)
+
+    latest, _ = verified_manifest(fetch("SHA256SUMS"), fetch("SHA256SUMS.sig"))
+    if version_key(latest) > version_key(version()):
+        print("Update available: " + latest + " (signed)")
+    else:
+        print("Up to date: " + version())
+
+
+def watch_shutdown(name):
+    """Hold only a bounded logind delay while the drive is mounted."""
+    from gi.repository import Gio, GLib
+
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    service = "org.freedesktop.login1"
+    path = "/org/freedesktop/login1"
+    interface = service + ".Manager"
+    loop = GLib.MainLoop()
+
+    def acquire():
+        args = GLib.Variant(
+            "(ssss)",
+            (
+                "shutdown",
+                "Google Drive Mount",
+                "Check pending Google Drive writes",
+                "delay",
+            ),
+        )
+        result, fds = bus.call_with_unix_fd_list_sync(
+            service,
+            path,
+            interface,
+            "Inhibit",
+            args,
+            GLib.VariantType.new("(h)"),
+            Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+            None,
+        )
+        return fds.get(result.unpack()[0])
+
+    lock = None
+
+    def shutdown(bus, sender, path, iface, signal, args):
+        nonlocal lock
+        if not args.unpack()[0]:
+            if lock is None:
+                lock = acquire()
+            return
+        if lock is None:
+            return
+        try:
+            deadline = time.monotonic() + 3.5
+            if pending_uploads(name):
+                print("Pending uploads detected at shutdown", flush=True)
+                sp.Popen(
+                    [
+                        "notify-send",
+                        "Google Drive Mount",
+                        "Uploads are pending. Keep this account connected on next login.",
+                    ]
+                )
+                while time.monotonic() < deadline and pending_uploads(name):
+                    time.sleep(0.25)
+        finally:
+            os.close(lock)
+            lock = None
+
+    bus.signal_subscribe(
+        service,
+        interface,
+        "PrepareForShutdown",
+        path,
+        None,
+        Gio.DBusSignalFlags.NONE,
+        shutdown,
+    )
+    lock = acquire()
+    monitor = Gio.NetworkMonitor.get_default()
+    online = monitor.get_network_available()
+
+    def changed(network, available):
+        nonlocal online
+        if available and not online:
+            sp.run(
+                [
+                    "systemctl",
+                    "--user",
+                    "kill",
+                    "--signal=HUP",
+                    "gdrive-mount@" + name + ".service",
+                ]
+            )
+        online = available
+
+    monitor.connect("network-changed", changed)
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"]) / ("gdrive-mount-" + name)
+    seen = None
+
+    def conflicts():
+        nonlocal seen
+        try:
+            write_state()
+        except OSError:
+            pass
+        try:
+            stamp = (runtime / "conflict").stat().st_mtime_ns
+        except OSError:
+            return True
+        if stamp != seen:
+            seen = stamp
+            sp.Popen(
+                [
+                    "notify-send",
+                    "Google Drive · " + name,
+                    "Concurrent changes detected. Look for a local conflict copy beside the original.",
+                ]
+            )
+            sp.run(
+                [
+                    "systemctl",
+                    "--user",
+                    "kill",
+                    "--signal=HUP",
+                    "gdrive-mount@" + name + ".service",
+                ]
+            )
+        return True
+
+    GLib.timeout_add_seconds(3, conflicts)
+    try:
+        write_state()
+    except OSError:
+        pass
+    loop.run()
+
+
+def upload_report(name):
+    count = pending_uploads(name)
+    if count:
+        return f"Files marked for upload in the local cache: {count}"
+    return "No pending writes detected in the cache. Close open files and verify important uploads online."
+
+
+def control(action, name):
+    if not profile(name).is_dir():
+        raise ValueError("Unknown account")
+    if action == "enable" and protected_profile(name):
+        raise ValueError("Primary is protected during development.")
+    if action == "disable" and (drives / name).is_mount():
+        import fcntl
+
+        lock = profile(name) / "offline.lock"
+        if lock.exists():
+            active = lock.open("a")
+            try:
+                fcntl.flock(active, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ValueError("Offline sync is in progress.") from None
+    if action == "disable" and (drives / name).is_mount() and pending_uploads(name):
+        raise ValueError(
+            "Pending uploads detected. Leave the drive mounted and retry after sync."
+        )
+    run("systemctl", "--user", action, "--now", "gdrive-mount@" + name + ".service")
+    write_state()
+
+
+def options(name):
+    defaults = dict(cache=10, rate=0, delay=5)
+    path = profile(name) / "settings.json"
+    if path.exists():
+        values = json.loads(path.read_text())
+        for k, (low, high) in dict(
+            cache=(1, 1024), rate=(0, 10000), delay=(1, 300)
+        ).items():
+            if type(values.get(k)) is not int or not low <= values[k] <= high:
+                raise ValueError("Invalid transfer preferences")
+        defaults.update(values)
+    return defaults
+
+
+def save_options(name, values):
+    with tempfile.NamedTemporaryFile("w", dir=profile(name), delete=False) as handle:
+        json.dump(values, handle)
+    os.replace(handle.name, profile(name) / "settings.json")
+
+
+def protected_profile(name):
+    return name == "primary" and (base / "protected-id").exists()
+
+
+def view_spec(name):
+    file = profile(name) / "view.json"
+    if not file.exists():
+        return None
+    spec = json.loads(file.read_text())
+    parent = spec["parent"]
+    if (
+        protected_profile(parent)
+        or parent == name
+        or (profile(parent) / "view.json").exists()
+    ):
+        raise ValueError("Invalid shared view parent")
+    if spec["kind"] not in ("shared", "links", "team"):
+        raise ValueError("Unknown view type")
+    if spec["kind"] == "team" and not re.fullmatch("[a-zA-Z0-9_-]{4,150}", spec["id"]):
+        raise ValueError("Invalid shared drive ID")
+    return spec
+
+
+def shared_drives(name):
+    if protected_profile(name) or view_spec(name):
+        raise ValueError("Choose a connected account.")
+    result = backend(
+        credentials(name),
+        ["backend", "drives", "cloud:"],
+        capture_output=True,
+        timeout=45,
+        check=True,
+    )
+    return json.loads(result.stdout) or []
+
+
+def new_view(parent):
+    if (
+        protected_profile(parent)
+        or view_spec(parent)
+        or not (drives / parent).is_mount()
+    ):
+        raise ValueError("Choose a connected account.")
+    kind = dialog(
+        "--list",
+        "--title=Add a read-only drive",
+        "--column=Type",
+        "--column=Contents",
+        "shared",
+        "Shared with me",
+        "team",
+        "Shared Drive",
+        "links",
+        "My Drive with Google document links",
+    )
+    if not kind:
+        return
+    spec = dict(parent=parent, kind=kind)
+    if kind == "team":
+        teams = shared_drives(parent)
+        if not teams:
+            raise ValueError(
+                "Google did not return any Shared Drives for this account."
+            )
+        choices = [
+            value
+            for i, team in enumerate(teams)
+            for value in (str(i + 1), team["name"])
+        ]
+        selected = dialog(
+            "--list",
+            "--title=Shared Drives",
+            "--column=Number",
+            "--column=Drive",
+            *choices,
+        )
+        if not selected:
+            return
+        spec["id"] = teams[int(selected) - 1]["id"]
+    name = dialog(
+        "--entry",
+        "--title=Read-only drive",
+        "--text=Choose a unique local label for this view.",
+    )
+    folder = profile(name)
+    folder.mkdir()
+    vault(name, initialize=True)
+    (folder / "view.json").write_text(json.dumps(spec))
+    control("enable", name)
+
+
+def mount_config(name):
+    spec = view_spec(name)
+    if not spec:
+        return credentials(name), ["--drive-skip-gdocs"]
+    cfg = credentials(spec["parent"])
+    if spec["kind"] == "team":
+        cfg["team_drive"] = spec["id"]
+    if spec["kind"] == "shared":
+        cfg["shared_with_me"] = "true"
+    return cfg, ["--read-only", "--drive-export-formats", "link.html"]
+
+
+def mount(name):
+    if protected_profile(name):
+        raise ValueError("Primary is protected during development.")
+    folder = profile(name)
+    if not folder.is_dir() or folder.is_symlink():
+        raise ValueError("Missing account")
+    target = drives / name
+    target.mkdir(parents=True, exist_ok=True)
+    if (
+        drives.is_symlink()
+        or target.is_symlink()
+        or target.is_mount()
+        or any(target.iterdir())
+    ):
+        raise ValueError(
+            "Mount directory must be empty, unmounted and free of symlinks"
+        )
+    if not (folder / "vault").is_dir():
+        raise ValueError("Encrypted vault required before mounting.")
+    config, view_flags = mount_config(name)
+    opts = options(name)
+    rate = ["--bwlimit", str(opts["rate"]) + "M"] if opts["rate"] else []
+    engine_stdin(config)
+    os.execve(
+        engine,
+        [
+            engine,
+            "--stdin-config",
+            "mount",
+            "cloud:",
+            str(target),
+            "--cache-dir",
+            str(cache_path(name)),
+            "--vfs-cache-mode",
+            "full",
+            "--vfs-cache-max-size",
+            str(opts["cache"]) + "G",
+            *rate,
+            "--vfs-cache-min-free-space",
+            "2G",
+            "--vfs-write-back",
+            str(opts["delay"]) + "s",
+            "--poll-interval",
+            "15s",
+            "--dir-cache-time",
+            "2m",
+            "--attr-timeout",
+            "1s",
+            "--umask",
+            "077",
+            "--drive-use-trash=true",
+            *view_flags,
+            "--log-level",
+            "ERROR",
+        ],
+        env,
+    )
+
+
+def dialog(*args):
+    p = sp.run(["zenity", *args], stdout=sp.PIPE, text=True)
+    if p.returncode:
+        sys.exit(p.returncode if p.returncode != 1 else 0)
+    return p.stdout.strip()
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) == 1:
+            import runpy
+
+            ui = libdir / "dashboard.py"
+            runpy.run_path(str(ui))["dashboard"](globals())
+        elif sys.argv[1] == "--version":
+            print(version())
+        elif sys.argv[1] == "verify" and len(sys.argv) == 4:
+            verify_package(sys.argv[2], sys.argv[3])
+        elif sys.argv[1] == "updates":
+            check_updates()
+        elif sys.argv[1] == "state":
+            write_state()
+        elif sys.argv[1] in ("pin", "unpin", "sync") and len(sys.argv) in (3, 4):
+            import runpy
+
+            fn = runpy.run_path(str(libdir / "offline.py"))["offline"]
+            fn(
+                globals(),
+                sys.argv[2],
+                sys.argv[1],
+                sys.argv[3] if len(sys.argv) == 4 else None,
+            )
+        elif len(sys.argv) == 3 and sys.argv[1] == "reconnect":
+            reconnect(sys.argv[2])
+        elif len(sys.argv) == 3 and sys.argv[1] == "view":
+            new_view(sys.argv[2])
+        elif sys.argv[1] == "add":
+            connect(
+                dialog(
+                    "--entry",
+                    "--title=Add Google account",
+                    "--text=Choose a local label for your account. Google will request read and write access.",
+                )
+            )
+        elif len(sys.argv) == 3 and sys.argv[1] in ("unlock", "encrypt"):
+            vault(sys.argv[2], sys.argv[1] == "encrypt")
+        elif len(sys.argv) == 3 and sys.argv[1] == "watch":
+            watch_shutdown(sys.argv[2])
+        elif len(sys.argv) == 3 and sys.argv[1] == "status":
+            if not profile(sys.argv[2]).is_dir():
+                raise ValueError("Unknown account")
+            print(upload_report(sys.argv[2]))
+        elif len(sys.argv) == 3 and sys.argv[1] in (
+            "connect",
+            "mount",
+            "enable",
+            "disable",
+        ):
+            action, name = sys.argv[1:]
+            if action == "mount":
+                mount(name)
+            elif action == "connect":
+                connect(name)
+            else:
+                control(action, name)
+        else:
+            sys.exit("Usage: gdrive [connect|enable|disable|status NAME]")
+    except (OSError, ValueError, sp.SubprocessError, KeyError) as e:
+        msg = (
+            str(e)
+            if isinstance(e, ValueError)
+            else "Drive operation failed. Check dependencies, Google authorization, keyring and service status."
+        )
+        if len(sys.argv) == 1 or sys.argv[1] in ("connect", "add", "view", "reconnect"):
+            sp.run(["zenity", "--error", "--text=" + msg])
+        sys.exit(msg)
